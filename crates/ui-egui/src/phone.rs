@@ -96,11 +96,33 @@ fn state(c: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_DESKTOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: draw the desktop layout on this thread whatever the window size, for upstream tests
+/// of a short desktop window (under 600 pt tall), which this port would otherwise draw as a phone.
+#[cfg(test)]
+pub(crate) fn force_desktop(on: bool) {
+    FORCE_DESKTOP.with(|f| f.set(on));
+}
+
 /// Whether the window is a phone: its shorter side is under the breakpoint, so a phone turned
 /// sideways keeps the phone layout (a desktop or tablet window is wide and tall).
 pub fn active(ctx: &Context) -> bool {
+    #[cfg(test)]
+    if FORCE_DESKTOP.with(std::cell::Cell::get) {
+        return false;
+    }
     let size = ctx.content_rect().size();
     is_narrow(size.x.min(size.y))
+}
+
+/// Whether a screen of `points` (width, height, at the display's own scale) is a phone: its shorter
+/// side is under the breakpoint.
+pub fn is_phone_screen(points: (f32, f32)) -> bool {
+    is_narrow(points.0.min(points.1))
 }
 
 fn is_narrow(short_side: f32) -> bool {
@@ -2049,6 +2071,33 @@ pub(crate) fn dialog_sheet(ctx: &Context, id: egui::Id, title: &str, body: impl 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Upstream's Auto interface-size cap (#4030) keeps a 900 x 460 pt desktop window on screen; on
+    /// a phone it would shrink the 2.625x density of a 1080 x 2400 px screen to 1.2x and lose the
+    /// phone layout. A phone screen keeps its density; a larger screen under 900 pt wide (a tablet
+    /// held upright) is still capped.
+    #[test]
+    fn auto_size_keeps_a_phone_screens_density() {
+        for (px, native, capped) in [((1080.0, 2400.0), 2.625_f32, false), ((1600.0, 2560.0), 2.5, true)] {
+            let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+            let ctx = Context::default();
+            for _ in 0..3 {
+                let mut input = egui::RawInput::default();
+                let points = egui::vec2(px.0, px.1) / (native * ctx.zoom_factor());
+                input.viewports.insert(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo { native_pixels_per_point: Some(native), monitor_size: Some(points), ..Default::default() },
+                );
+                ctx.run_ui(input, |ui| app.logic(ui.ctx())).drop_without_applying_deltas();
+            }
+            let drawn = ctx.zoom_factor() * native;
+            if capped {
+                assert!(drawn < native, "a {px:?} px desktop screen at {native}x is capped: {drawn}");
+            } else {
+                assert!((drawn - native).abs() < 1e-3, "a {px:?} px phone keeps {native}x: {drawn}");
+            }
+        }
+    }
 
     #[test]
     fn phone_layout_starts_below_the_breakpoint() {
