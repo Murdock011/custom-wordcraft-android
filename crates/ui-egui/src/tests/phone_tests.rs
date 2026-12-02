@@ -249,6 +249,11 @@ fn phone_tap_away_closes_the_menu_and_keeps_the_selection() {
     for _ in 0..30 {
         frame(&mut a, Vec::new());
     }
+    // The offsets below are into Web Layout's text (Print Layout, the phone's default, has margins).
+    a.run("view.webLayout", json!({})).unwrap();
+    for _ in 0..30 {
+        frame(&mut a, Vec::new());
+    }
     let page = a.canvas.page_rects.first().copied().expect("the canvas laid out");
     phone_press(&mut a, &mut frame, egui::pos2(page.left() + 70.0, page.top() + 20.0), 40);
     assert_eq!(a.session.selected_text().trim(), "people", "the long press selected the word");
@@ -382,6 +387,11 @@ fn phone_double_tap_selects_a_word_on_native() {
         frame(&mut a, Vec::new());
     }
     assert!(a.phone, "a 400 pt wide screen is a phone");
+    // The offsets below are into Web Layout's text (Print Layout, the phone's default, has margins).
+    a.run("view.webLayout", json!({})).unwrap();
+    for _ in 0..30 {
+        frame(&mut a, Vec::new());
+    }
     let delay = ctx.options(|o| o.input_options.max_double_click_delay);
     assert_eq!(delay, egui::InputOptions::default().max_double_click_delay, "the native phone keeps egui's delay");
     let Some(page) = a.canvas.page_rects.first().copied() else { panic!("the canvas laid out") };
@@ -956,4 +966,16 @@ fn phone_template_tiles_fit_the_width() {
             }
         }
     }
+}
+
+/// The phone opens a document in Print Layout, the pages as they print, fitted to the width.
+#[test]
+fn phone_opens_in_print_layout() {
+    let mut a = app();
+    let (_ctx, mut frame) = phone_frames(400.0);
+    for _ in 0..5 {
+        frame(&mut a, Vec::new());
+    }
+    assert!(a.phone, "a 400 pt wide screen is a phone");
+    assert_eq!(a.session.view.mode, wordcraft_layout::ViewMode::Print);
 }
