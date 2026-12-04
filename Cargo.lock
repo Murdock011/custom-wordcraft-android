@@ -9237,6 +9237,7 @@ version = "0.20.0"
 dependencies = [
  "android-activity",
  "android_logger",
+ "craft",
  "eframe",
  "egui",
  "egui-winit",

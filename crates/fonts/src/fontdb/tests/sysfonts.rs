@@ -1032,6 +1032,8 @@ fn android_font_folders_are_scanned() {
     assert!(db.has_family(FAMILY));
     assert_eq!(db.face(FAMILY, "Regular").family, FAMILY);
     std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Diagram fallback matches the primary font's serif/sans classification while body-text
 /// fallback preserves loaded order (#5672), and changing user fonts invalidates run fallbacks.
 #[test]

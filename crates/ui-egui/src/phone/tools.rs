@@ -17,7 +17,6 @@ use wordcraft_engine::CommandSpec;
 use super::tiles::{GUTTER, MORE};
 use super::{Md, set_menu};
 use crate::WordApp;
-use crate::icons;
 use crate::theme::{medium, regular};
 
 /// The menu state of All tools: past the tabs and More.
@@ -392,7 +391,7 @@ fn row(ui: &mut Ui, m: Md, label: &str, sub: Option<&str>, chevron: bool, enable
         paint_cut(ui, Pos2::new(r.left() + 4.0, r.center().y + 13.0), width, s, regular(12.0), m.on_surface_variant);
     }
     if chevron {
-        icons::paint(
+        super::legacy_icons::paint(
             ui.painter(),
             Rect::from_center_size(Pos2::new(r.right() - 20.0, r.center().y), vec2(20.0, 20.0)),
             "chevronRight",
@@ -424,7 +423,11 @@ fn heading(ui: &mut Ui, m: Md, text: &str) {
 /// A command's row: its label, why it cannot run now (when it cannot), and a chevron when it asks
 /// for a value. True when tapped.
 fn command_row(app: &WordApp, ui: &mut Ui, m: Md, spec: &CommandSpec) -> bool {
-    let reason = if crate::widgets::enabled(app, spec.id) { None } else { Some(app.session.why_disabled(spec.id).unwrap_or("Not available now")) };
+    let reason = if crate::app::command_board::command_enabled(app, spec.id) {
+        None
+    } else {
+        Some(app.session.why_disabled(spec.id).unwrap_or("Not available now"))
+    };
     let asks = !required(spec.params).is_empty();
     row(ui, m, crate::tl!(spec.label), reason.map(|r| crate::tl!(r)), asks, reason.is_none())
 }

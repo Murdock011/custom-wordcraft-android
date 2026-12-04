@@ -35,7 +35,6 @@ use fallback_data::{DiagramFallbackCache, FallbackCache, RunFallbackCache};
 use names::CatalogEntry;
 #[cfg(test)]
 use names::android_font_dirs;
-pub(crate) use names::face_names;
 pub use names::{LocalName, base_style, name_language_matches, system_font_dirs};
 use names::{MAX_FILE_FACES, enumerate_faces, make_face};
 #[cfg(test)]

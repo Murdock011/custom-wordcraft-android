@@ -7,7 +7,7 @@
 
 /// WordCraft as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.wordcraft.png")),
     accent: Some([0x3f, 0x5f, 0xe0]),
@@ -427,6 +427,13 @@ pub struct WordApp {
     pub spelling_review: Option<proofing_pane::SpellingForm>,
     /// The status bar's message, until its `until` passes.
     pub(crate) status: Option<Status>,
+    /// Phone port: the phone layout has set its opening view once this session ([`phone::active`]).
+    phone_fitted: bool,
+    /// Phone port: a tab sheet leads with icon buttons for its commonest commands, and drops the
+    /// text rows they repeat ([`phone::compact_tab_bar`]). On by default; not a setting yet.
+    pub compact_tab_bars: bool,
+    /// Phone port: whether the phone layout is on this frame ([`phone::active`]).
+    pub(crate) phone: bool,
     /// The latest formatting shortcut announcement for the active window.
     pub(crate) announcement: Option<announce::Announcement>,
     pub previews: previews::Previews,
@@ -441,7 +448,7 @@ pub struct WordApp {
     /// Focus (#1678): the ribbon is dropped down from the Focus bar, over the page. The shell
     /// owns the flag while it draws; the app reads it back after each pass.
     pub(crate) ribbon_dropped: bool,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
     pub(crate) updates_rt: updates_ui::Runtime,
     /// The documents (by id) the missing-fonts download box has been considered for
     /// ([`font_download::tick`]), in every window.

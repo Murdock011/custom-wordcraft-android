@@ -11,5 +11,7 @@ mod android;
 mod app;
 mod clip;
 mod files;
+#[cfg(target_os = "android")]
+mod host_files;
 mod ime;
 mod speech;

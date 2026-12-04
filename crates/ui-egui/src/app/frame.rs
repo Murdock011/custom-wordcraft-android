@@ -82,61 +82,43 @@ impl WordApp {
         let dropped = self.ribbon_dropped;
         let key = self.windows.window_key();
         let ribbon_out = std::cell::RefCell::new(None);
+        // Phone port: a phone screen has the phone's bars, drawn first, and no title bar, ribbon or
+        // status bar; the File view keeps the whole screen.
+        let phone = crate::phone::active(ui.ctx());
+        self.phone = phone;
+        if phone && !self.ui.backstage {
+            crate::phone::chrome(self, ui);
+        }
+        let pack_offer = !phone && language_packs::bar_offer(self);
         let shell = AppShell::new(key)
             .mode_set(ScreenModeSet::Document)
             .screen_mode(Bind::given(mode))
             .dropped(Bind::given(dropped))
             .window_title(self.window_title())
-            .page(self.ui.backstage, crate::backstage::scope(), |_| None, crate::backstage::show)
-            .title_bar(|_| None, chrome::title_bar::show)
-            .top(Slot::new("screenBar").screen_bar(), |_| None, chrome::screen_bar::show)
-            // The ribbon is a tab strip over a group row: its slots are as tall as it is and stack it. A slot of the
-            // default size is one options bar high and lays its content in one line, which put the groups beside the
-            // tabs and collapsed every one of them.
-            .top(
-                Slot::new("ribbonDrop").drops().size(SlotSize::Content),
-                |_| None,
-                |ui, _cx, app: &mut WordApp| {
-                    if !stale(app) {
-                        *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
-                    }
-                },
-            )
-            .top(
-                Slot::new("ribbon").size(SlotSize::Content),
-                |_| None,
-                |ui, _cx, app: &mut WordApp| {
-                    if !stale(app) {
-                        *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
-                    }
-                },
-            )
-            // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
-            // the default size (one options bar high) clips it, so a press on it reached nothing.
-            .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
-            .status(true, |_| None, chrome::status_bar::show)
-            .body(|ui, _cx, app: &mut WordApp| {
-                if stale(app) {
-                    return;
-                }
-                if !app.has_document() {
-                    // The page area offers Blank document, Browse… and Home, so the empty window
-                    // is not a dead end (#3126). The page itself stays empty until one is made or
-                    // opened, as #1129 has it.
-                    crate::canvas::empty_state(app, ui);
-                    return;
-                }
-                panes::show(app, ui, |ui, _cx, app| {
-                    if app.session.md_source.is_some() {
-                        crate::md_source::show(app, ui);
-                    } else {
-                        canvas::show(app, ui);
-                    }
-                });
-                if app.session.read_aloud.open && !stale(app) {
-                    read_aloud::show(app, ui);
+            .page(self.ui.backstage, crate::backstage::scope(), |_| None, crate::backstage::show);
+        let shell = if phone { shell } else { desktop_chrome(shell, pack_offer, &stale, &ribbon_out) };
+        let shell = shell.body(|ui, _cx, app: &mut WordApp| {
+            if stale(app) {
+                return;
+            }
+            if !app.has_document() {
+                // The page area offers Blank document, Browse… and Home, so the empty window
+                // is not a dead end (#3126). The page itself stays empty until one is made or
+                // opened, as #1129 has it.
+                crate::canvas::empty_state(app, ui);
+                return;
+            }
+            panes::show(app, ui, |ui, _cx, app| {
+                if app.session.md_source.is_some() {
+                    crate::md_source::show(app, ui);
+                } else {
+                    canvas::show(app, ui);
                 }
             });
+            if app.session.read_aloud.open && !stale(app) {
+                read_aloud::show(app, ui);
+            }
+        });
         let out = shell.show(ui, self);
         // The output belongs to the window that drew it: another window swapped in mid-draw
         // must not take its flags.
@@ -184,4 +166,42 @@ impl WordApp {
             ctx.open_url(egui::OpenUrl::new_tab(url));
         }
     }
+}
+
+/// The desktop's chrome slots: the title bar, the screen bar, the ribbon, the language pack bar and
+/// the status bar. A phone draws its own bars instead ([`crate::phone::chrome`]).
+fn desktop_chrome<'a>(
+    shell: AppShell<'a, WordApp>,
+    pack_offer: bool,
+    stale: &'a (dyn Fn(&WordApp) -> bool + 'a),
+    ribbon_out: &'a std::cell::RefCell<Option<craft::menu::RibbonOutput<String>>>,
+) -> AppShell<'a, WordApp> {
+    shell
+        .title_bar(|_| None, chrome::title_bar::show)
+        .top(Slot::new("screenBar").screen_bar(), |_| None, chrome::screen_bar::show)
+        // The ribbon is a tab strip over a group row: its slots are as tall as it is and stack it. A slot of the
+        // default size is one options bar high and lays its content in one line, which put the groups beside the
+        // tabs and collapsed every one of them.
+        .top(
+            Slot::new("ribbonDrop").drops().size(SlotSize::Content),
+            |_| None,
+            |ui, _cx, app: &mut WordApp| {
+                if !stale(app) {
+                    *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
+                }
+            },
+        )
+        .top(
+            Slot::new("ribbon").size(SlotSize::Content),
+            |_| None,
+            |ui, _cx, app: &mut WordApp| {
+                if !stale(app) {
+                    *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
+                }
+            },
+        )
+        // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
+        // the default size (one options bar high) clips it, so a press on it reached nothing.
+        .top(Slot::new("languagePack").size(SlotSize::Content).visible(pack_offer), |_| None, language_packs::pack_bar)
+        .status(true, |_| None, chrome::status_bar::show)
 }

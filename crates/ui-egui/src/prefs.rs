@@ -94,6 +94,12 @@ pub struct Prefs {
     #[serde(skip)]
     pub nav_collapsed: std::collections::HashSet<wordcraft_doc::Path>,
     pub show_discord: bool,
+    /// Phone: the selection menu is a row of icon buttons ([`crate::phone::compact_context_menu`]),
+    /// or the list when off. Kept between runs.
+    pub compact_selection_menu: bool,
+    /// Phone: the List style (the floating formatting bar and a list sheet per tab) in place of the
+    /// Tiles style (a tab bar and tile sheets), the default.
+    pub phone_list_style: bool,
     /// User name (File › Options) for comments and tracked changes. `None` (no saved name) keeps
     /// the default; a saved empty name stays empty (#4368).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,6 +206,8 @@ impl Default for Prefs {
             pane_order: Vec::new(),
             nav_collapsed: Default::default(),
             show_discord: true,
+            compact_selection_menu: true,
+            phone_list_style: false,
             author: None,
             language: i18n::AUTO.into(),
             editing: wordcraft_engine::Prefs::default(),

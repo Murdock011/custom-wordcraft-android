@@ -24,7 +24,7 @@ fn android_main(app: AndroidApp) {
         let _ = files::DIR.set(dir);
     }
     let options = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
-    let result = eframe::run_native("WordCraft", options, Box::new(|_cc| Ok(Box::new(crate::app::Shell::new()) as Box<dyn eframe::App>)));
+    let result = eframe::run_native("WordCraft", options, Box::new(|cc| Ok(Box::new(crate::app::Shell::new(cc)) as Box<dyn eframe::App>)));
     if let Err(e) = result {
         log::error!("eframe stopped: {e}");
     }
@@ -160,6 +160,16 @@ pub extern "system" fn Java_ai_storyteller_wordcraft_nativeapp_MainActivity_nati
     let path: String = env.with_env(|env| path.try_to_string(env)).resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     let uri: String = env.with_env(|env| uri.try_to_string(env)).resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     files::opened(name, path, uri);
+}
+
+/// The system picker closed with no document: the oldest open pick is cancelled.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_storyteller_wordcraft_nativeapp_MainActivity_nativeOpenCancelled<'local>(
+    _env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+) {
+    files::open_cancelled();
 }
 
 /// Whether WordCraft opens a document named `name` with MIME type `mime` (`files::accepts_document`).

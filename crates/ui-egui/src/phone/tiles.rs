@@ -14,7 +14,6 @@ use super::{
     row_icon, set_menu, shading_swatches, shown_tabs, sub,
 };
 use crate::WordApp;
-use crate::icons;
 use crate::theme::{medium, regular};
 
 /// The narrowest a tile may be, and its height (an icon over two lines of label).
@@ -195,7 +194,7 @@ pub(super) fn label(app: &WordApp, item: &Item) -> String {
 
 /// Whether the tile can run now: the engine command's `enabled`, or always for a page or a dialog.
 pub(super) fn enabled(app: &WordApp, item: &Item) -> bool {
-    app.session.registry.get(item.id).is_none() || crate::widgets::enabled(app, item.id)
+    app.session.registry.get(item.id).is_none() || crate::app::command_board::command_enabled(app, item.id)
 }
 
 /// The formatting at the selection, read once a frame for the tiles' on state.
@@ -257,14 +256,6 @@ fn sheet_height(h: f32) -> f32 {
 
 fn tab_bar_rect_id() -> egui::Id {
     egui::Id::unique("phone_tab_bar_rect")
-}
-
-/// Whether a press at `pos` is on the tab bar (it never counts as outside the sheet). Only a tab bar
-/// drawn on the last frame or this one counts: the List style, a dialog sheet or the keyboard hide it.
-pub(super) fn on_tab_bar(ctx: &Context, pos: Option<Pos2>) -> bool {
-    let now = ctx.cumulative_frame_nr();
-    let rect = ctx.data(|d| d.get_temp::<(Rect, u64)>(tab_bar_rect_id())).filter(|(_, at)| at + 1 >= now).map(|(r, _)| r);
-    matches!((pos, rect), (Some(p), Some(r)) if r.contains(p))
 }
 
 /// A tile's icon: the List row's icon, or the ribbon's for the commands the List style has no row for.
@@ -370,7 +361,7 @@ fn tab_bar(app: &mut WordApp, ui: &mut Ui) {
                 ui.painter().rect_filled(pill, 16.0, m.outline_variant);
             }
             let ink = if is_on { m.on_primary_container } else { m.on_surface_variant };
-            icons::paint(ui.painter(), Rect::from_center_size(pill.center(), vec2(24.0, 24.0)), tab_icon(slot), ink, m.primary);
+            super::legacy_icons::paint(ui.painter(), Rect::from_center_size(pill.center(), vec2(24.0, 24.0)), tab_icon(slot), ink, m.primary);
             if slot == MORE && contextual {
                 ui.painter().circle_filled(Pos2::new(pill.center().x + 13.0, pill.top() + 6.0), 4.0, m.primary);
             }
@@ -574,7 +565,7 @@ fn tile(ui: &mut Ui, m: Md, w: f32, icon: &str, text: &str, on: bool, enabled: b
     } else {
         m.on_surface
     };
-    icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(r.center().x, r.top() + 22.0), vec2(24.0, 24.0)), icon, ink, m.primary);
+    super::legacy_icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(r.center().x, r.top() + 22.0), vec2(24.0, 24.0)), icon, ink, m.primary);
     let max_w = (w - 4.0).max(1.0);
     let widest = text.split(' ').map(|word| ui.painter().layout_no_wrap(word.to_owned(), regular(12.0), ink).size().x).fold(0.0, f32::max);
     let size = if widest <= max_w { 12.0 } else { (12.0 * max_w / widest).floor().clamp(9.0, 11.0) };
