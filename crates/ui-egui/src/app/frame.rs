@@ -93,11 +93,12 @@ impl WordApp {
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |_| {});
         } else if phone::active(ctx) {
-            // A phone: touch bars around the page. It opens in Web Layout, the edit view: text
-            // reflows to the screen at a readable size. View › Print view switches to the pages.
+            // A phone: touch bars around the page. It opens in Print Layout, the pages as they
+            // print, zoomed to the page width. View › Web Layout reflows the text to the screen.
             if !self.phone_fitted {
                 self.phone_fitted = true;
-                let _ = self.run("view.webLayout", json!({}));
+                let _ = self.run("view.printLayout", json!({}));
+                let _ = self.run("view.pageWidth", json!({}));
             }
             phone::follow_theme(self, ctx);
             phone::top_bar(self, ui);
