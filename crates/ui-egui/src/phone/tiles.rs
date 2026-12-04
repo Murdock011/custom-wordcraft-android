@@ -403,8 +403,7 @@ fn frame(app: &mut WordApp, ui: &mut Ui, title: &str, body: impl FnOnce(&mut Wor
     let ctx = ui.ctx().clone();
     let m = md(&ctx);
     // The sheet takes the input: while it is open the page must not hold the keyboard.
-    app.canvas.want_focus = false;
-    app.canvas.focused = false;
+    app.canvas.release_focus(&ctx);
     let height = sheet_height(ctx.content_rect().height() - TAB_BAR_H);
     let panel = Panel::bottom("phone_tiles_sheet")
         .exact_size(height)
@@ -504,8 +503,7 @@ const DIALOG_MAX: f32 = 0.85;
 pub(super) fn tools_sheet(app: &mut WordApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let m = md(&ctx);
-    app.canvas.want_focus = false;
-    app.canvas.focused = false;
+    app.canvas.release_focus(&ctx);
     let height = (ctx.content_rect().height() * DIALOG_MAX).max(SHEET_HEADER_H + TILE_H);
     let title = crate::tl!(&super::tools::title(&ctx)).to_string();
     let panel = Panel::bottom("phone_tools_sheet")

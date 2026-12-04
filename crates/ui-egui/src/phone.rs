@@ -399,7 +399,7 @@ pub(crate) fn rows(tab: usize) -> &'static [(&'static str, &'static str)] {
 /// Runs a command from the phone chrome. The page keeps the keyboard: a toolbar press hands the
 /// focus back to the page, so the keyboard stays up while the user types.
 fn run(app: &mut WordApp, id: &str) {
-    app.canvas.want_focus = true;
+    app.canvas.focus_pending = true;
     let _ = match id {
         "ui.colors" => app.run("ui.dialog", json!({"name": "colors"})),
         // Table: Insert Table asks for the rows and columns, as Word's sheet does.
@@ -501,8 +501,7 @@ pub(crate) fn take_pointer(ctx: &Context, selection_menu_open: bool, outside_sel
 /// Opens the menu on a tab, and takes the keyboard away from the page: the menu and the keyboard
 /// never show together.
 pub(crate) fn open_menu(app: &mut WordApp, ctx: &Context, tab: usize) {
-    app.canvas.want_focus = false;
-    app.canvas.focused = false;
+    app.canvas.release_focus(&ctx);
     set_menu(ctx, Some(tab));
     // The keyboard takes a few frames to go; keep drawing until it has.
     ctx.request_repaint();
@@ -708,8 +707,7 @@ pub fn bottom_bar(app: &mut WordApp, ui: &mut Ui) {
                 if keyboard_bar {
                     // Fixed at the right: Hide Keyboard hands the focus back, and the tab bar returns.
                     if icon_button(ui, m, "chevronDown", "Hide Keyboard").clicked() {
-                        app.canvas.want_focus = false;
-                        app.canvas.focused = false;
+                        app.canvas.release_focus(&ctx);
                         ctx.request_repaint();
                     }
                 } else if icon_button(ui, m, "more", "More").clicked() {
@@ -852,7 +850,7 @@ fn pick_row(app: &mut WordApp, ctx: &Context, id: &str) {
         _ => run(app, id),
     }
     // A menu row keeps the keyboard down: the menu is open.
-    app.canvas.want_focus = false;
+    app.canvas.focus_pending = false;
 }
 
 /// One icon button of a compact bar: (icon, tooltip and name, the row's command id).
@@ -997,8 +995,7 @@ fn menu(app: &mut WordApp, ui: &mut Ui, tab: usize) {
     let ctx = ui.ctx().clone();
     // The sheet takes the input: while it is open the page must not hold focus, or a tap on a row
     // reaches the page's text input, raises the keyboard, and keyboard_rising closes the sheet.
-    app.canvas.want_focus = false;
-    app.canvas.focused = false;
+    app.canvas.release_focus(&ctx);
     let height = (ctx.content_rect().height() * 0.55).clamp(300.0, 520.0);
     // Flat top edge: the rounded corners showed dark wedges on the device, so the sheet is square.
     let top_only = CornerRadius::ZERO;
@@ -1275,7 +1272,7 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
                 let label = app.session.registry.get(id).map_or(id, |c| c.label);
                 if list_row(ui, m, crate::tl!(label), "lineSpacing", false).clicked() {
                     let _ = app.run(id, json!({}));
-                    app.canvas.want_focus = false;
+                    app.canvas.focus_pending = false;
                 }
             }
             if list_row(ui, m, crate::tl!("Paragraph…"), "lineSpacing", true).clicked() {
@@ -1302,7 +1299,7 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
                 for name in names {
                     if list_row(ui, m, &name, "styles", false).clicked() {
                         let _ = app.run("para.style", json!({"style": name}));
-                        app.canvas.want_focus = false;
+                        app.canvas.focus_pending = false;
                     }
                 }
             });
@@ -1314,7 +1311,7 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
                     if list_row(ui, m, &f, "fontdialog", false).clicked() {
                         let name = app.previews.font_stored(&f);
                         let _ = app.run("format.font", json!({"name": name}));
-                        app.canvas.want_focus = false;
+                        app.canvas.focus_pending = false;
                     }
                 }
             });
@@ -1351,7 +1348,7 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
                         let fill = h.rgb().map(|c| Color32::from_rgb(c.0, c.1, c.2));
                         if swatch(ui, m, fill).clicked() {
                             let _ = app.run("format.highlight", json!({"color": format!("{h:?}")}));
-                            app.canvas.want_focus = false;
+                            app.canvas.focus_pending = false;
                         }
                     }
                 });
@@ -1395,7 +1392,7 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
                 for (label, icon, id, params) in choices {
                     if list_row(ui, m, label, icon, false).clicked() {
                         let _ = app.run(id, params.clone());
-                        app.canvas.want_focus = false;
+                        app.canvas.focus_pending = false;
                     }
                 }
             });
@@ -1405,13 +1402,13 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
         Sub::Colour => {
             if list_row(ui, m, crate::tl!("Automatic"), "fontcolor", false).clicked() {
                 let _ = app.run("format.color", json!({"color": "auto"}));
-                app.canvas.want_focus = false;
+                app.canvas.focus_pending = false;
             }
             ui.horizontal_wrapped(|ui| {
                 for hex in FONT_COLOURS {
                     if swatch(ui, m, Some(hex_colour(hex))).clicked() {
                         let _ = app.run("format.color", json!({"color": hex}));
-                        app.canvas.want_focus = false;
+                        app.canvas.focus_pending = false;
                     }
                 }
             });
@@ -1673,7 +1670,7 @@ fn align_tiles(app: &mut WordApp, ui: &mut Ui, m: Md) {
             resp.on_hover_text(crate::tl!(label));
             if clicked {
                 let _ = app.run("table.cellAlign", json!({"value": value}));
-                app.canvas.want_focus = false;
+                app.canvas.focus_pending = false;
             }
         }
     });
@@ -1713,7 +1710,7 @@ fn shading_swatches(app: &mut WordApp, ui: &mut Ui, m: Md) {
             if clicked {
                 let value = colour.map_or(Value::Null, |h| json!(h));
                 let _ = app.run("table.shading", json!({"color": value}));
-                app.canvas.want_focus = false;
+                app.canvas.focus_pending = false;
             }
         }
     });

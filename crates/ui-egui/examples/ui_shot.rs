@@ -7,7 +7,7 @@
 //! `docs/control-protocol.md`), `{"shot": "/abs/out.png"}` to save the window as PNG, or
 //! `{"steps": n}` to run extra frames, or `{"wait": ms}` to keep running frames for a while (for
 //! background work such as a Zotero session). The window is 1440×900 pt at 2× and opens the sample
-//! document unless the first line is `{"empty": true}`; `{"tap": [x, y]}` taps a phone point; `{"empty": true, "startScreen": true}`
+//! document unless the first line is `{"empty": true}`; `{"empty": true, "startScreen": true}`
 //! starts the way the desktop app does with nothing to open (File › Home, #766). A line
 //! `{"width": w}`, `{"height": h}` or `{"ppp": s}` sets the window size in points or its pixels
 //! per point (e.g. 1.45 for a 145 % desktop, to see text as it is drawn there).
@@ -16,12 +16,11 @@
 //! folder rather than the person's, or in `"storeDir"` given on the same line (with
 //! `CRAFT_LANGUAGE_PACK_INDEX` for a local pack index).
 
+use craft::automation::control::{ControlChannel, ControlRequest};
 use wordcraft_engine::Session;
-use wordcraft_ui_egui::{ControlRequest, Services, WordApp};
+use wordcraft_ui_egui::{Services, WordApp};
 
 static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The phone tab sheet to open on the first frame (`{"phoneSheet": tab}`), or -1.
-static SHEET_TAB: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: ui_shot script.jsonl");
@@ -54,16 +53,13 @@ fn main() {
         }
         None => {}
     }
-    let mut app = WordApp::new(Session::new(doc), Services::default()).with_control(rx);
-    app.integrated_titlebar = true;
+    let mut app = WordApp::new(Session::new(doc), Services::default()).with_control(ControlChannel::new(rx));
     if lines.first().is_some_and(|l| l.get("startScreen").is_some()) {
         app.start_screen();
     }
     let w = lines.iter().find_map(|l| l.get("width").and_then(|v| v.as_f64())).unwrap_or(1440.0) as f32;
     let h = lines.iter().find_map(|l| l.get("height").and_then(|v| v.as_f64())).unwrap_or(900.0) as f32;
-    // `{"ppp": 1.45}` (or `{"scale": 2.625}`, a phone at 412x915 pt) on a line sets the pixels per point.
-    let ppp =
-        lines.iter().find_map(|l| l.get("ppp").or_else(|| l.get("scale")).and_then(|v| v.as_f64())).map(|p| p.clamp(0.5, 4.0)).unwrap_or(2.0) as f32;
+    let ppp = lines.iter().find_map(|l| l.get("ppp").and_then(|v| v.as_f64())).map(|p| p.clamp(0.5, 4.0)).unwrap_or(2.0) as f32;
     let mut harness =
         egui_kittest::Harness::builder().with_size(egui::vec2(w, h)).with_pixels_per_point(ppp).with_max_steps(1_000_000).wgpu().build_ui_state(
             |ui, app: &mut WordApp| {
@@ -71,19 +67,21 @@ fn main() {
                     return;
                 }
                 let ctx = ui.ctx().clone();
-                // `{"phoneSheet": tab}` opens the phone's tab sheet once, on the first frame.
-                let tab = SHEET_TAB.swap(-1, std::sync::atomic::Ordering::Relaxed);
-                if tab >= 0 {
-                    app.open_phone_sheet(&ctx, tab as usize);
-                }
                 app.logic(&ctx);
                 app.ui(ui);
             },
             app,
         );
     harness.input_mut().max_texture_side = Some(8192);
-    if let Some(t) = lines.iter().find_map(|l| l.get("phoneSheet").and_then(|v| v.as_u64())) {
-        SHEET_TAB.store(t as i32, std::sync::atomic::Ordering::Relaxed);
+    // PLAN(app-hub): craft-ui `testing` feature and craft-automation in dev-dependencies
+    // PLAN(shell-w11): assumed `wordcraft_ui_egui::ui_fonts` and `i18n::Lang::EN`
+    if let Err(error) = craft::ui::shell::embed::install(
+        &harness.ctx,
+        craft::ui::testing::install_spec(),
+        &wordcraft_ui_egui::ui_fonts(wordcraft_ui_egui::i18n::Lang::EN),
+    ) {
+        eprintln!("installing the UI runtime failed: {error:?}");
+        std::process::exit(1);
     }
     READY.store(true, std::sync::atomic::Ordering::Relaxed);
     step_n(&mut harness, 6);
@@ -105,28 +103,6 @@ fn main() {
                 step(&mut harness);
                 std::thread::sleep(std::time::Duration::from_millis(16));
             }
-        } else if let Some(p) = l.get("tap").and_then(|v| v.as_array()) {
-            // A phone tap at [x, y] points: pressed for a few frames, then released.
-            let at = egui::pos2(p.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32, p.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
-            let button =
-                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            harness.input_mut().events.push(egui::Event::PointerMoved(at));
-            step(&mut harness);
-            harness.input_mut().events.push(button(true));
-            step_n(&mut harness, 3);
-            harness.input_mut().events.push(button(false));
-            step_n(&mut harness, 6);
-        } else if let Some(p) = l.get("longPress").and_then(|v| v.as_array()) {
-            // A phone long press at [x, y] points: the press is held about 0.7 s, then released.
-            let at = egui::pos2(p.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32, p.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
-            let button =
-                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            harness.input_mut().events.push(egui::Event::PointerMoved(at));
-            step(&mut harness);
-            harness.input_mut().events.push(button(true));
-            step_n(&mut harness, 40);
-            harness.input_mut().events.push(button(false));
-            step_n(&mut harness, 4);
         } else if let Some(m) = l.get("method").and_then(|v| v.as_str()) {
             let (req, reply) = ControlRequest::new(m, l.get("params").cloned().unwrap_or_default());
             tx.send(req).expect("send");
@@ -145,12 +121,10 @@ fn main() {
     }
 }
 
-/// Applies the harness's pending raw input and advances one UI frame.
+/// Hands the app's frame input to the runtime and advances one UI frame.
 fn step(harness: &mut egui_kittest::Harness<'_, WordApp>) {
-    let mut raw = std::mem::take(harness.input_mut());
     let ctx = harness.ctx.clone();
-    harness.state_mut().raw_input_hook(&ctx, &mut raw);
-    *harness.input_mut() = raw;
+    craft::ui::shell::embed::before_input(&ctx, |out| harness.state_mut().frame_input(out));
     harness.step();
 }
 
