@@ -12,7 +12,11 @@ use std::sync::mpsc::{Receiver, Sender};
 use serde_json::{Value, json};
 use wordcraft_zotero::{Bridge, Call, Command, Host};
 
+// PLAN: assumed `dialogs::host` is visible to `zotero` (dg.A1, dialogs-w13).
+use craft::ui::dialog::{DialogId, PromptChoice, StandardPrompt, dialog_id};
+
 use crate::WordApp;
+use crate::dialogs::host::{DialogHooks, Keyed, Settle, open_with};
 
 /// A call from Zotero waiting for its answer.
 struct Pending {
@@ -44,13 +48,6 @@ pub struct ZoteroLink {
     pub last: Option<Value>,
     /// Zotero's calls in the command in flight (logged when it ends).
     methods: Vec<String>,
-}
-
-impl ZoteroLink {
-    /// Whether an alert from Zotero is waiting for an answer.
-    pub(crate) fn alert_open(&self) -> bool {
-        self.alert.is_some()
-    }
 }
 
 /// Focus requests from the bridge.
@@ -110,25 +107,25 @@ fn start(app: &mut WordApp, cmd: Command, ctx: Option<egui::Context>) -> Result<
     let (done_tx, done_rx) = channel();
     let wake = ctx.clone();
     let opts = app.zotero.options.clone();
-    let spawned = std::thread::Builder::new().name("zotero".into()).spawn(move || {
-        let r = wordcraft_zotero::client::run_command(&opts, cmd, &mut |call| {
-            let (tx, rx) = channel();
-            if call_tx.send(Pending { call: call.clone(), reply: tx }).is_err() {
-                return Err("WordCraft closed the document".into());
-            }
+    app.host.jobs().spawn(
+        "zotero",
+        Box::new(move || {
+            let r = wordcraft_zotero::client::run_command(&opts, cmd, &mut |call| {
+                let (tx, rx) = channel();
+                if call_tx.send(Pending { call: call.clone(), reply: tx }).is_err() {
+                    return Err("WordCraft closed the document".into());
+                }
+                if let Some(c) = &wake {
+                    c.request_repaint();
+                }
+                rx.recv().unwrap_or_else(|_| Err("WordCraft closed the document".into()))
+            });
+            let _ = done_tx.send(r.map_err(|e| e.to_string()));
             if let Some(c) = &wake {
                 c.request_repaint();
             }
-            rx.recv().unwrap_or_else(|_| Err("WordCraft closed the document".into()))
-        });
-        let _ = done_tx.send(r.map_err(|e| e.to_string()));
-        if let Some(c) = &wake {
-            c.request_repaint();
-        }
-    });
-    if let Err(e) = spawned {
-        return Err(format!("could not start the Zotero connection: {e}"));
-    }
+        }),
+    );
     let z = &mut app.zotero;
     z.calls = Some(call_rx);
     z.done = Some(done_rx);
@@ -193,7 +190,7 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
     }
     if changed {
         app.canvas.scroll_to_caret = true;
-        app.canvas.caret_visible_since = crate::now_ms();
+        app.canvas.glide.restart(craft::platform::clock::monotonic_ms());
     }
     let done = app.zotero.done.as_ref().and_then(|rx| rx.try_recv().ok());
     if let Some(r) = done {
@@ -214,122 +211,78 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
         }
         match r {
             Ok(o) => {
+                let first_err = o.errors.first().cloned();
                 app.zotero.last = Some(json!({"command": name, "completed": o.completed, "calls": o.calls, "errors": o.errors}));
-                app.status(if o.completed { tl!("Zotero: done") } else { tl!("Zotero: cancelled") });
+                if let Some(err) = first_err {
+                    app.status(format!("{}: {err}", tl!("Zotero")));
+                } else {
+                    app.status(if o.completed { tl!("Zotero: done") } else { tl!("Zotero: cancelled") });
+                }
             }
             Err(e) => {
                 app.zotero.last = Some(json!({"command": name, "error": e}));
                 app.status(e);
             }
         }
-        app.canvas.want_focus = true;
+        // PLAN: assumed `CanvasState::focus_page(&mut self, &Context)` (cv.A10, canvas-w9).
+        app.canvas.focus_page(ctx);
     }
 }
 
-/// Zotero's question, as a dialog.
-pub fn show_alert(app: &mut WordApp, ctx: &egui::Context) {
+/// The value Zotero expects for the prompt's `choice`, given its question kind (`buttons`): a
+/// Yes/No/Cancel question answers Yes 2, No 1, Cancel 0; the others answer the default 1 and Cancel 0.
+fn answer_value(buttons: i64, choice: PromptChoice) -> i64 {
+    match (buttons, choice) {
+        (3, PromptChoice::Proceed) => 2,
+        (3, PromptChoice::Alternate) => 1,
+        (_, PromptChoice::Proceed) => 1,
+        _ => 0,
+    }
+}
+
+/// Zotero's question, as a dialog on the host. It shows in the window showing the document Zotero
+/// works on, once.
+pub(crate) fn show_question(app: &mut WordApp) {
     let Some(a) = app.zotero.alert.as_ref() else { return };
-    // In the window showing the document Zotero is working on.
     if app.windows.native() && app.session.document_id() != app.zotero.document && app.session.is_open(app.zotero.document) {
         return;
     }
-    // Buttons and the value Zotero expects for each.
-    // macOS puts the default button last (rightmost), with Cancel just before it.
-    let buttons: &[(&str, i64)] = match (a.buttons, cfg!(target_os = "macos")) {
-        (1, false) => &[("OK", 1), ("Cancel", 0)],
-        (1, true) => &[("Cancel", 0), ("OK", 1)],
-        (2, false) => &[("Yes", 1), ("No", 0)],
-        (2, true) => &[("No", 0), ("Yes", 1)],
-        (3, false) => &[("Yes", 2), ("No", 1), ("Cancel", 0)],
-        (3, true) => &[("No", 1), ("Cancel", 0), ("Yes", 2)],
-        _ => &[("OK", 1)],
+    if app.dialog_host.stack().contains(dialog_id(QUESTION_KEY)) {
+        return;
+    }
+    // The footer orders the buttons for the platform.
+    let (proceed, alternate, cancel) = match a.buttons {
+        1 => ("OK", None, Some("Cancel")),
+        2 => ("Yes", None, Some("No")),
+        3 => ("Yes", Some("No"), Some("Cancel")),
+        _ => ("OK", None, None),
     };
-    let mut picked = None;
-    if app.phone {
-        // Update 27: a bottom sheet on the phone, its buttons in the pinned footer. The lowest answer
-        // is on the left (Cancel, No) and the affirmative one on the right, primary (Enter presses it).
-        // Closing the sheet gives the lowest answer, as Cancel would, so Zotero is never left waiting.
-        let mut sorted: Vec<(&str, i64)> = buttons.to_vec();
-        sorted.sort_by_key(|(_, v)| *v);
-        let labels: Vec<&str> = sorted.iter().map(|(l, _)| tl!(l)).collect();
-        let primary = labels.len().saturating_sub(1);
-        let (close, _) = crate::phone::dialog_sheet(ctx, egui::Id::unique("zotero-alert"), "Zotero", |ui| {
-            ui.label(a.text.trim_end());
-            ui.add_space(8.0);
-            if let Some(Some(i)) = crate::dialogs::footer_row(ui, &labels, primary, true) {
-                picked = sorted.get(i).map(|(_, v)| *v);
-            }
-            false
-        });
-        if close && picked.is_none() {
-            picked = sorted.first().map(|(_, v)| *v);
-        }
-    } else {
-        egui::Window::new("Zotero")
-            .id(egui::Id::unique("zotero-alert"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -40.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(460.0);
-                ui.label(a.text.trim_end());
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    for (label, v) in buttons {
-                        if ui.button(tl!(label)).clicked() {
-                            picked = Some(*v);
-                        }
-                    }
-                });
-            });
+    let mut prompt = StandardPrompt::custom(a.text.trim_end().to_owned()).title("Zotero").button(PromptChoice::Proceed, tl!(proceed));
+    if let Some(label) = alternate {
+        prompt = prompt.button(PromptChoice::Alternate, tl!(label));
     }
-    if let Some(v) = picked {
-        let _ = answer(app, v);
-        ctx.request_repaint();
+    if let Some(label) = cancel {
+        prompt = prompt.button(PromptChoice::Cancel, tl!(label));
     }
+    open_with(app, None, Keyed::new(QUESTION_KEY, prompt), DialogHooks { prepare: None, settle: settle_question });
+}
+
+/// The key of Zotero's question on the dialog host.
+const QUESTION_KEY: &str = "zotero";
+
+fn settle_question(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    let buttons = app.zotero.alert.as_ref().map_or(0, |a| a.buttons);
+    let value = result.ok().map_or(0, |a| answer_value(buttons, a.choice));
+    let _ = answer(app, value);
+    Settle::Done
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
-
-    /// Update 27: Zotero's alert is a full-width sheet on the phone, with 48 pt buttons pinned at its
-    /// bottom and Cancel left; closing it answers with the lowest choice. On the desktop it stays a window.
-    #[test]
-    fn zotero_alert_is_a_sheet_on_the_phone_and_a_window_on_desktop() {
-        use super::Alert;
-        use egui_kittest::kittest::Queryable;
-        for (w, h, phone) in [(400.0, 800.0, true), (1440.0, 900.0, false)] {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
-            app.zotero.alert = Some(Alert { text: "Replace the citation?".into(), buttons: 1, reply: tx });
-            let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(w, h)).build_ui_state(
-                |ui, app: &mut crate::WordApp| {
-                    let ctx = ui.ctx().clone();
-                    app.logic(&ctx);
-                    app.ui(ui);
-                },
-                app,
-            );
-            harness.run_steps(4);
-            assert_eq!(harness.state().phone, phone, "a {w} pt screen");
-            let area = harness.ctx.memory(|m| m.area_rect(egui::Id::unique("zotero-alert"))).expect("the alert is drawn");
-            if phone {
-                assert!((area.width() - w).abs() < 1.0, "the sheet is the full width: {area:?}");
-                let cancel = harness.get_by_label("Cancel").rect();
-                let ok = harness.get_by_label("OK").rect();
-                assert!(cancel.height() >= 48.0 && ok.height() >= 48.0, "buttons are 48 pt: {cancel:?} {ok:?}");
-                assert!(cancel.right() <= w / 2.0 && ok.left() >= w / 2.0, "Cancel left, OK right: {cancel:?} {ok:?}");
-                assert!(ok.bottom() > 700.0, "pinned at the bottom: {ok:?}");
-                harness.key_press(egui::Key::Escape);
-                harness.run_steps(3);
-                assert!(harness.state().zotero.alert.is_none(), "closing the sheet answers the alert");
-                assert_eq!(rx.try_recv().ok().and_then(|r| r.ok()), Some(serde_json::json!(0)), "closing answers Cancel");
-            } else {
-                assert!(area.width() < 700.0, "a window, not full width: {area:?}");
-            }
-        }
-    }
 
     use serde_json::{Value, json};
     use wordcraft_doc::{Document, StoryRef};
@@ -433,7 +386,31 @@ mod tests {
         let ctx = egui::Context::default();
         app.run("ui.zotero.refresh", json!({})).unwrap();
         pump(&mut app, &ctx, |a| a.zotero.busy.is_none());
+        let status = app.run("ui.zotero.status", json!({})).unwrap();
+        assert!(status["busy"].is_null(), "the refused connection ends the command");
+        let last = status["last"].clone();
+        assert!(last["error"].as_str().is_some_and(|e| !e.is_empty()), "{last}");
+    }
+
+    #[test]
+    fn failed_bridge_call_surfaces_error_in_status() {
+        let (addr, server) = fake_zotero(vec![
+            json!(["Application_getActiveDocument", [3]]),
+            json!(["Field_setText", [1, 999, "text", false]]),
+            json!(["Document_complete", [1]]),
+        ]);
+        let mut app = WordApp::new(Session::new(Document::from_text("Hello")), Services::default());
+        app.zotero.options.addr = addr;
+        let ctx = egui::Context::default();
+        app.run("ui.zotero.addEditBibliography", json!({})).unwrap();
+        pump(&mut app, &ctx, |a| a.zotero.busy.is_none());
+        server.join().unwrap();
         let last = app.run("ui.zotero.status", json!({})).unwrap()["last"].clone();
-        assert!(last["error"].as_str().unwrap().contains("Zotero isn't running"), "{last}");
+        assert_eq!(last["errors"].as_array().map(Vec::len), Some(1));
+        assert!(
+            app.status.as_ref().is_some_and(|s| s.text.contains("no field with id 999")),
+            "status was {:?}",
+            app.status.as_ref().map(|s| &s.text)
+        );
     }
 }

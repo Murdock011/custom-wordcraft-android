@@ -266,7 +266,10 @@ class MainActivity : GameActivity() {
                 nativeOpened(name, dest.path, uri.toString())
             } catch (e: Exception) {
                 android.util.Log.w("wordcraft", "open failed: $e")
+                nativeOpenCancelled()
             }
+        } else {
+            nativeOpenCancelled()
         }
         filesBusy = false
         nextFile()
@@ -593,6 +596,9 @@ class MainActivity : GameActivity() {
 
     /** The user picked the document at [uri]; its bytes are in the cache file at [path]. */
     private external fun nativeOpened(name: String, path: String, uri: String)
+
+    /** The system picker closed with no document (or the document could not be copied). */
+    private external fun nativeOpenCancelled()
 
     /** Next copy for the system clipboard, prefixed with "c", or an empty string. */
     private external fun nativeTakeClip(): String

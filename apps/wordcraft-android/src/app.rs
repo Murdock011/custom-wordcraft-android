@@ -5,15 +5,25 @@
 //! queue in `ime.rs`. Each frame the queued messages become egui IME and key events, which the
 //! canvas already handles for the web build.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use craft::host::{Files, Host, Wake};
+use craft::platform::appearance::SystemReader;
+use craft::platform::clipboard::Clipboard;
+use craft::platform::open::{FileIntake, IntakeSender};
+use craft::settings::{Location, OpenOptions, SettingsStore, SharedSettings};
+use craft::ui::InstallSpec;
+use craft::ui::shell::embed;
+use craft::window::system::NoWindows;
 use egui::{Event, ImeEvent, Key};
 use wordcraft_engine::Session;
 use wordcraft_engine::doc::Pos;
-use wordcraft_ui_egui::async_saves::{AsyncSaves, SaveOutcome};
-use wordcraft_ui_egui::{Inbox, MAX_RECENT, Services, WordApp};
+use wordcraft_ui_egui::prefs::Prefs;
+use wordcraft_ui_egui::{Services, WordApp};
 
-use crate::files::{self, Done, Request};
+use crate::files;
+use crate::host_files::AndroidFiles;
 use crate::ime::{self, Msg, Op, Span};
 
 /// Android `KeyEvent` codes the keyboard sends.
@@ -43,78 +53,54 @@ pub struct Shell {
     /// Messages read from the queue so far. Published with the context: the input method knows
     /// its edits took effect once the context's count reaches what it sent.
     drained: u64,
-    saves: AsyncSaves,
-    inbox: Inbox,
-    /// The Recent list as last kept on disk, so it is written only when it changes.
-    saved_recent: Vec<String>,
-    /// The settings as last kept on disk (`ui.json`), and frames since they were compared.
-    saved_ui: Vec<u8>,
-    ui_frames: u32,
+    /// The system picker and the documents' cache copies.
+    files: Arc<AndroidFiles>,
+    /// Documents shared to the app or opened from another app.
+    intake: IntakeSender,
+    /// The settings store (in the data directory), written as settings change.
+    settings: SharedSettings<Prefs>,
 }
 
-/// How often (in frames) the settings are compared with what is on disk.
-const UI_SAVE_FRAMES: u32 = 60;
-
 impl Shell {
-    pub fn new() -> Self {
-        // A blank document on the session's region, as File › New makes it. Nothing to open is the
-        // desktop's start-up (`apps/wordcraft/src/main.rs`), so the Start screen goes over it below.
-        let mut session = Session::new(wordcraft_engine::doc::Document::new());
-        let blank = session.blank_document();
-        session.set_document(blank);
-        // Read Aloud speaks through Android's TextToSpeech (`speech.rs`, MainActivity.kt), not a program.
-        session.read_aloud.use_host(std::sync::Arc::new(crate::speech::AndroidSpeech));
-        let saves = AsyncSaves::default();
-        let inbox = Inbox::default();
-        let services = Services {
-            close_quits: true,
-            open_async: Some(Box::new(|purpose: &str| files::request(Request::Open { purpose: purpose.into() }))),
-            // Recent entries of picked documents are content locations: read them through the picker's grant.
-            open_location: Some(Box::new(files::read_location)),
-            // Exports ask for a name; the system picker decides where the file goes.
-            pick_save: Some(Box::new(|name: &str| Some(name.to_string()))),
-            async_saves: Some(saves.clone()),
-            download: Some(Box::new({
-                let saves = saves.clone();
-                // Plain Save rewrites the picked document it was opened from or saved to; Save As,
-                // exports and a first save ask with the system picker.
-                move |path: &str, bytes: &[u8], save_as: bool| {
-                    let name = std::path::Path::new(path).file_name().map_or_else(|| "document".into(), |n| n.to_string_lossy().into_owned());
-                    let dir = files::DIR.get().cloned().unwrap_or_else(std::env::temp_dir);
-                    let ticket = saves.start();
-                    let file = dir.join(format!("save-{ticket}.bin"));
-                    match std::fs::write(&file, bytes) {
-                        Ok(()) => {
-                            let path = file.to_string_lossy().into_owned();
-                            match files::save_target().filter(|_| !save_as && !files::is_export(&name)) {
-                                Some(uri) => files::request(Request::Write { ticket, name, uri, path }),
-                                None => files::request(Request::Save { ticket, name, path }),
-                            }
-                        }
-                        Err(e) => saves.finish(ticket, SaveOutcome::Failed(e.to_string())),
-                    }
-                    Ok(())
-                }
-            })),
-            // The system print dialog prints the PDF from a cache file (Kotlin deletes it).
-            print: Some(Box::new(|bytes: &[u8]| {
-                let dir = files::DIR.get().cloned().unwrap_or_else(std::env::temp_dir);
-                let file = dir.join("print.pdf");
-                std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
-                files::request(Request::Print { path: file.to_string_lossy().into_owned() });
-                Ok(())
-            })),
-            inbox: Some(inbox.clone()),
-            clipboard_text: Some(Box::new(crate::clip::text)),
-            ..Default::default()
+    /// The app on the window of `cc`: the framework's runtime, the host (files, settings, the
+    /// interface language) and a blank document, with File › Home over it when the Start screen
+    /// option is on, as the desktop app does with nothing to open.
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let waker = {
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
         };
-        let mut app = WordApp::new(session, services);
-        // The saved settings, or the defaults with the Light theme on a first start.
-        let saved_ui = files::load_ui().unwrap_or_default();
-        app.apply_prefs(wordcraft_ui_egui::UiState::android(Some(saved_ui.as_slice()).filter(|b| !b.is_empty())));
+        let settings = open_settings();
+        let lang = wordcraft_ui_egui::i18n::Lang::from_pref(&settings.lock().get().language);
+        let spec = InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(NoWindows))
+            .app_id("wordcraft")
+            .system(SystemReader::start(waker.clone()))
+            .clipboard(Clipboard::new(crate::clip::AndroidClipboard));
+        if let Err(e) = embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)) {
+            log::error!("the UI runtime did not install: {e:?}");
+        }
+        let files = Arc::new(AndroidFiles::default());
+        let service: Arc<dyn Files> = files.clone();
+        let host = Arc::new(
+            Host::builder(wordcraft_ui_egui::APP)
+                .i18n(wordcraft_ui_egui::i18n::catalogs())
+                .files(service)
+                .settings(Arc::new(settings.clone()))
+                .lang(lang.craft_lang())
+                .build(),
+        );
+        let (intake, sender) = FileIntake::new(Wake::new(waker));
+        let region = wordcraft_ui_egui::i18n::system_region();
+        let mut session = Session::new(wordcraft_engine::blank_document(&region));
+        session.system_region = region;
+        // Read Aloud speaks through Android's TextToSpeech (`speech.rs`, MainActivity.kt), not a program.
+        session.read_aloud.use_host(Arc::new(crate::speech::AndroidSpeech));
+        let services = Services { intake: Some(intake), ..Default::default() };
+        let mut app = WordApp::new(session, services).with_host(host).with_settings(settings.clone());
         // Local recovery, the desktop store: copies of unsaved work survive the process being killed.
         if let Some(dir) = files::recovery_dir() {
-            let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(ime::wake);
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(ime::wake);
             match app.session.enable_recovery(dir, wake) {
                 Ok(()) => ime::set_flusher(app.session.recovery_flusher()),
                 Err(e) => log::warn!("local recovery unavailable: {e}"),
@@ -122,49 +108,12 @@ impl Shell {
         }
         // Nothing to open: Home comes up over the blank document when the Start screen option is on.
         app.start_screen();
-        let recent = files::load_recent();
-        app.ui.recent = recent.clone();
-        Self {
-            app,
-            pending: Vec::new(),
-            held: None,
-            field_typed: 0,
-            applying: false,
-            drained: 0,
-            saves,
-            inbox,
-            saved_recent: recent,
-            saved_ui,
-            ui_frames: 0,
-        }
+        Self { app, pending: Vec::new(), held: None, field_typed: 0, applying: false, drained: 0, files, intake: sender, settings }
     }
 
-    /// A picked document now lives at `loc`: the title, Recent and plain Save follow it.
-    fn adopt_location(&mut self, loc: String) {
-        self.app.session.path = Some(loc.clone().into());
-        self.app.ui.recent.retain(|r| *r != loc);
-        self.app.ui.recent.insert(0, loc);
-        self.app.ui.recent.truncate(MAX_RECENT);
-    }
-
+    /// What Kotlin reported: picks and saves to the file service, messages to the status line.
     fn drain_files(&mut self) {
-        for (ticket, done) in files::drain_saved() {
-            let outcome = match done {
-                Done::Saved(location) => {
-                    if let Some(loc) = location {
-                        self.adopt_location(loc);
-                    }
-                    SaveOutcome::Saved
-                }
-                Done::Cancelled => SaveOutcome::Cancelled,
-                Done::Failed(e) => SaveOutcome::Failed(e),
-            };
-            self.saves.finish(ticket, outcome);
-        }
-        let opened = files::drain_opened();
-        if !opened.is_empty() {
-            self.inbox.lock().unwrap_or_else(|e| e.into_inner()).extend(opened);
-        }
+        self.files.poll(&self.intake);
         for msg in files::drain_notices() {
             self.app.status(msg);
         }
@@ -184,14 +133,6 @@ impl Shell {
         }
         let para = s.doc.para_at(&s.sel.focus)?;
         Some((s.sel.focus.clone(), para.text.clone()))
-    }
-
-    /// The composition's document range, for the canvas to underline (`canvas.composing`).
-    fn mirror_composing(&mut self) {
-        self.app.canvas.composing = self.held.as_ref().and_then(|h| {
-            let (start, end) = ime::span_bytes(&h.span)?;
-            Some((Pos { off: start, ..h.at.clone() }, Pos { off: end, ..h.at.clone() }))
-        });
     }
 
     /// Keeps the held span only while the caret is where it was left and the text is unchanged.
@@ -368,20 +309,7 @@ impl eframe::App for Shell {
             ctx.request_repaint();
         }
         self.app.logic(ctx);
-        if self.app.ui.recent != self.saved_recent {
-            files::save_recent(&self.app.ui.recent);
-            self.saved_recent = self.app.ui.recent.clone();
-        }
-        self.ui_frames += 1;
-        if self.ui_frames >= UI_SAVE_FRAMES {
-            self.ui_frames = 0;
-            if let Some(bytes) = self.app.prefs_json()
-                && bytes != self.saved_ui
-            {
-                files::save_ui(&bytes);
-                self.saved_ui = bytes;
-            }
-        }
+        self.settings.lock().tick(std::time::Instant::now());
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -399,7 +327,7 @@ impl eframe::App for Shell {
         }
         raw.events.append(&mut self.pending);
         raw.system_theme = Some(if ime::NIGHT.load(Ordering::Relaxed) { egui::Theme::Dark } else { egui::Theme::Light });
-        self.app.raw_input_hook(ctx, raw);
+        embed::before_input(ctx, |out| self.app.frame_input(out));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -425,7 +353,6 @@ impl eframe::App for Shell {
             self.sync_held();
             ime::publish_context(self.context_line());
         }
-        self.mirror_composing();
         // egui sets `output.ime` while a text position is focused: that is when the keyboard shows.
         let wants = ui.ctx().output(|o| o.ime.is_some());
         ime::WANTS_KEYBOARD.store(wants, std::sync::atomic::Ordering::Relaxed);
@@ -438,4 +365,17 @@ impl eframe::App for Shell {
             crate::clip::copied(t);
         }
     }
+}
+
+/// The settings store in the app's data directory, or in memory when there is none.
+fn open_settings() -> SharedSettings<Prefs> {
+    let location = match files::DIR.get() {
+        Some(dir) => Location::Dir(dir.join("settings")),
+        None => Location::Memory,
+    };
+    let (store, report) = SettingsStore::<Prefs>::open_with(OpenOptions::new(location));
+    if report.has_problems() {
+        log::warn!("preferences: {report:?}");
+    }
+    SharedSettings::new(store)
 }

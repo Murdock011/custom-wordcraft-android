@@ -23,9 +23,11 @@ level = "warn"
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "android-game-activity"] }
 egui = { workspace = true }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
 wordcraft-engine = { workspace = true }
 wordcraft-ui-egui = { workspace = true }
+# The framework host: files, settings, clipboard and the UI runtime, as the web app uses them.
+craft = { workspace = true, features = ["platform-appearance", "platform-clipboard", "settings", "ui", "window"] }
 android_logger = "0.15"
 android-activity = { version = "0.6", features = ["game-activity"] }
 jni = "0.22"

@@ -236,12 +236,37 @@ pub fn notice(msg: String) {
     crate::ime::wake();
 }
 
+static OPEN_CANCELLED: Mutex<u32> = Mutex::new(0);
+
+/// Kotlin: the system picker closed with nothing opened.
+pub fn open_cancelled() {
+    if let Ok(mut n) = OPEN_CANCELLED.lock() {
+        *n += 1;
+    }
+    crate::ime::wake();
+}
+
+/// How many open picks were cancelled since the last call.
+pub fn take_open_cancelled() -> u32 {
+    OPEN_CANCELLED.lock().map(|mut n| std::mem::take(&mut *n)).unwrap_or(0)
+}
+
+/// Whether a status message is waiting (a failed read says so through one).
+pub fn has_notices() -> bool {
+    NOTICES.lock().is_ok_and(|n| !n.is_empty())
+}
+
 pub fn drain_notices() -> Vec<String> {
     NOTICES.lock().map(|mut n| n.drain(..).collect()).unwrap_or_default()
 }
 
 pub fn drain_saved() -> Vec<(u64, Done)> {
     SAVED.lock().map(|mut v| v.drain(..).collect()).unwrap_or_default()
+}
+
+/// Picked documents as (location, cache file). The cache files stay: the file service reads them.
+pub fn drain_opened_copies() -> Vec<(String, PathBuf)> {
+    OPENED.lock().map(|mut v| v.drain(..).map(|(loc, path)| (loc, PathBuf::from(path))).collect()).unwrap_or_default()
 }
 
 /// Picked documents as (location, bytes); the cache files are removed.

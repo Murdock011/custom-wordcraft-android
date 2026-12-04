@@ -7,16 +7,11 @@ use egui::{Align2, Color32, Context, CornerRadius, Layout, Margin, Order, Panel,
 use serde_json::{Value, json};
 
 use crate::WordApp;
-use crate::icons;
 use crate::theme::{medium, regular};
 
+mod legacy_icons;
 mod tiles;
 mod tools;
-
-/// Opens All tools on Search (Search Commands on a phone).
-pub(crate) fn open_tools_search(ctx: &Context) {
-    tools::open_search(ctx);
-}
 
 /// Windows narrower than this (points) get the phone layout. A phone held upright is about 390 pt.
 pub const MAX_WIDTH: f32 = 600.0;
@@ -145,7 +140,7 @@ fn paint_state(ui: &Ui, rect: Rect, radius: u8, color: Color32, resp: &egui::Res
 fn icon_button(ui: &mut Ui, m: Md, icon: &str, tip: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ICON_BTN, ICON_BTN), Sense::click());
     paint_state(ui, r, (ICON_BTN / 2.0) as u8, m.on_surface, &resp);
-    icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(24.0, 24.0)), icon, m.on_surface_variant, m.primary);
+    legacy_icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(24.0, 24.0)), icon, m.on_surface_variant, m.primary);
     // The name a screen reader or a test finds the button by is its tooltip.
     let name = crate::tl!(tip).to_string();
     let enabled = ui.is_enabled();
@@ -180,7 +175,6 @@ pub fn top_bar(app: &mut WordApp, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             if icon_button(ui, m, "file", "File").clicked() {
                 let _ = app.run("ui.backstage", json!({"value": true}));
-                crate::backstage::open_phone_menu(ui.ctx());
             }
             // The name gets what the icons on the right leave, and is cut short. Three icons are on
             // the right: Undo, Redo and Save, or in Read mode Edit Document, Next and Previous.
@@ -192,19 +186,20 @@ pub fn top_bar(app: &mut WordApp, ui: &mut Ui) {
                     if icon_button(ui, m, "printLayout", "Edit Document").clicked() {
                         run(app, "view.printLayout");
                     }
-                    let (back, forward) = (app.canvas.scroll_offset.x > 0.5, app.canvas.scroll_offset.x + 0.5 < app.canvas.scroll_max.x);
+                    // The page view keeps its own reading position: the turns are its Page Down and Page Up keys.
+                    let (back, forward) = (true, true);
                     ui.add_enabled_ui(forward, |ui| {
                         if icon_button(ui, m, "chevronRight", "Next Page").clicked() {
-                            crate::canvas::turn_read_page(app, 1.0);
+                            turn_read_page(ui.ctx(), 1.0);
                         }
                     });
                     ui.add_enabled_ui(back, |ui| {
                         if icon_button(ui, m, "chevronLeft", "Previous Page").clicked() {
-                            crate::canvas::turn_read_page(app, -1.0);
+                            turn_read_page(ui.ctx(), -1.0);
                         }
                     });
                 } else {
-                    let can_save = app.has_document() && crate::widgets::enabled(app, "file.save");
+                    let can_save = app.has_document() && crate::app::command_board::command_enabled(app, "file.save");
                     ui.add_enabled_ui(can_save, |ui| {
                         if icon_button(ui, m, "save", "Save").clicked() {
                             run(app, "file.save");
@@ -241,17 +236,27 @@ pub fn follow_theme(app: &mut WordApp, ctx: &Context) {
     }
 }
 
+/// Turns Read Mode's page as its keys do: Page Down forward, Page Up back, on the next pass.
+fn turn_read_page(ctx: &Context, direction: f32) {
+    let key = if direction > 0.0 { egui::Key::PageDown } else { egui::Key::PageUp };
+    let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    ctx.input_mut(|i| i.events.push(event));
+    ctx.request_repaint();
+}
+
 /// How long a status message stays on the phone. The desktop status bar keeps it for the same time.
 const STATUS_MS: f64 = 6000.0;
 
 /// The status message as a strip under the app bar. A phone has no status bar, so a notice (a
 /// file that can't be opened, a save that fell back to the picker) would otherwise go unseen.
 pub fn status_line(app: &WordApp, ui: &mut Ui) {
-    let Some((msg, at)) = app.status_msg.as_ref() else { return };
-    let age = crate::now_ms() - at;
-    if !(0.0..STATUS_MS).contains(&age) {
+    let Some(status) = app.status.as_ref() else { return };
+    let msg = &status.text;
+    let left = status.until - craft::platform::clock::monotonic_ms();
+    if left <= 0.0 {
         return;
     }
+    let age = (STATUS_MS - left).max(0.0);
     let ctx = ui.ctx().clone();
     ctx.request_repaint_after(std::time::Duration::from_millis((STATUS_MS - age).max(0.0) as u64 + 50));
     let m = md(&ctx);
@@ -399,7 +404,7 @@ pub(crate) fn rows(tab: usize) -> &'static [(&'static str, &'static str)] {
 /// Runs a command from the phone chrome. The page keeps the keyboard: a toolbar press hands the
 /// focus back to the page, so the keyboard stays up while the user types.
 fn run(app: &mut WordApp, id: &str) {
-    app.canvas.want_focus = true;
+    app.canvas.focus_pending = true;
     let _ = match id {
         "ui.colors" => app.run("ui.dialog", json!({"name": "colors"})),
         // Table: Insert Table asks for the rows and columns, as Word's sheet does.
@@ -470,39 +475,10 @@ pub(crate) fn sheet_rect(ctx: &Context) -> Option<Rect> {
     ctx.data(|d| d.get_temp::<Rect>(sheet_rect_id()))
 }
 
-/// Whether a phone menu owns the pointer this frame. An open sheet takes its own area, and a press
-/// outside it closes the sheet. A press outside the selection menu (`outside_selection_menu`, with
-/// that menu open) closes only the menu, and keeps the selection. Either way the page gets none of
-/// the gesture (no caret, no selection, no scroll) until the pointer is released.
-pub(crate) fn take_pointer(ctx: &Context, selection_menu_open: bool, outside_selection_menu: bool) -> bool {
-    let (down, pressed, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.latest_pos()));
-    let gesture = egui::Id::unique("phone_gesture_taken");
-    if !down {
-        ctx.data_mut(|d| d.remove::<bool>(gesture));
-        return false;
-    }
-    // A press on the Tiles style's tab bar is the tab bar's alone: the page under it gets nothing.
-    if pressed && tiles::on_tab_bar(ctx, pos) {
-        ctx.data_mut(|d| d.insert_temp(gesture, true));
-        return true;
-    }
-    if pressed {
-        let rect = ctx.data(|d| d.get_temp::<Rect>(sheet_rect_id()));
-        let outside_sheet = sheet_open(ctx) && !tiles::on_tab_bar(ctx, pos) && matches!((pos, rect), (Some(p), Some(r)) if !r.contains(p));
-        if outside_sheet || (selection_menu_open && outside_selection_menu) {
-            set_menu(ctx, None);
-            ctx.data_mut(|d| d.insert_temp(gesture, true));
-            return true;
-        }
-    }
-    sheet_open(ctx) || ctx.data(|d| d.get_temp::<bool>(gesture)).unwrap_or(false)
-}
-
 /// Opens the menu on a tab, and takes the keyboard away from the page: the menu and the keyboard
 /// never show together.
 pub(crate) fn open_menu(app: &mut WordApp, ctx: &Context, tab: usize) {
-    app.canvas.want_focus = false;
-    app.canvas.focused = false;
+    app.canvas.release_focus(&ctx);
     set_menu(ctx, Some(tab));
     // The keyboard takes a few frames to go; keep drawing until it has.
     ctx.request_repaint();
@@ -708,8 +684,7 @@ pub fn bottom_bar(app: &mut WordApp, ui: &mut Ui) {
                 if keyboard_bar {
                     // Fixed at the right: Hide Keyboard hands the focus back, and the tab bar returns.
                     if icon_button(ui, m, "chevronDown", "Hide Keyboard").clicked() {
-                        app.canvas.want_focus = false;
-                        app.canvas.focused = false;
+                        app.canvas.release_focus(&ctx);
                         ctx.request_repaint();
                     }
                 } else if icon_button(ui, m, "more", "More").clicked() {
@@ -815,7 +790,7 @@ pub fn context_menu(app: &mut WordApp, ui: &mut Ui) {
     for (label, icon, id) in
         [("Cut", "cut", "edit.cut"), ("Copy", "copy", "edit.copy"), ("Paste", "paste", "edit.paste"), ("Select All", "select", "select.all")]
     {
-        let on = crate::widgets::enabled(app, id) && (selected || !matches!(id, "edit.cut" | "edit.copy"));
+        let on = crate::app::command_board::command_enabled(app, id) && (selected || !matches!(id, "edit.cut" | "edit.copy"));
         ui.add_enabled_ui(on, |ui| {
             if list_row(ui, m, crate::tl!(label), icon, false).clicked() {
                 let _ = app.run(id, json!({}));
@@ -852,7 +827,7 @@ fn pick_row(app: &mut WordApp, ctx: &Context, id: &str) {
         _ => run(app, id),
     }
     // A menu row keeps the keyboard down: the menu is open.
-    app.canvas.want_focus = false;
+    app.canvas.focus_pending = false;
 }
 
 /// One icon button of a compact bar: (icon, tooltip and name, the row's command id).
@@ -944,7 +919,7 @@ pub fn compact_context_menu(app: &mut WordApp, ui: &mut Ui) {
         for (icon, label, id) in
             [("cut", "Cut", "edit.cut"), ("copy", "Copy", "edit.copy"), ("paste", "Paste", "edit.paste"), ("select", "Select All", "select.all")]
         {
-            let on = crate::widgets::enabled(app, id) && (selected || !matches!(id, "edit.cut" | "edit.copy"));
+            let on = crate::app::command_board::command_enabled(app, id) && (selected || !matches!(id, "edit.cut" | "edit.copy"));
             if bar_button(ui, m, icon, label, label, on).clicked() {
                 let _ = app.run(id, json!({}));
                 ui.close();
@@ -979,7 +954,7 @@ fn bar_button(ui: &mut Ui, m: Md, icon: &str, label: &str, name: &str, enabled: 
         ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(12), m.outline_variant);
     }
     let ink = if enabled { m.on_surface } else { m.on_surface_variant.gamma_multiply(0.45) };
-    icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(r.center().x, r.top() + 22.0), vec2(24.0, 24.0)), icon, ink, m.primary);
+    legacy_icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(r.center().x, r.top() + 22.0), vec2(24.0, 24.0)), icon, ink, m.primary);
     ui.painter().text(Pos2::new(r.center().x, r.bottom() - 14.0), Align2::CENTER_CENTER, crate::tl!(label), regular(12.0), ink);
     resp
 }
@@ -997,8 +972,7 @@ fn menu(app: &mut WordApp, ui: &mut Ui, tab: usize) {
     let ctx = ui.ctx().clone();
     // The sheet takes the input: while it is open the page must not hold focus, or a tap on a row
     // reaches the page's text input, raises the keyboard, and keyboard_rising closes the sheet.
-    app.canvas.want_focus = false;
-    app.canvas.focused = false;
+    app.canvas.release_focus(&ctx);
     let height = (ctx.content_rect().height() * 0.55).clamp(300.0, 520.0);
     // Flat top edge: the rounded corners showed dark wedges on the device, so the sheet is square.
     let top_only = CornerRadius::ZERO;
@@ -1275,7 +1249,7 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
                 let label = app.session.registry.get(id).map_or(id, |c| c.label);
                 if list_row(ui, m, crate::tl!(label), "lineSpacing", false).clicked() {
                     let _ = app.run(id, json!({}));
-                    app.canvas.want_focus = false;
+                    app.canvas.focus_pending = false;
                 }
             }
             if list_row(ui, m, crate::tl!("Paragraph…"), "lineSpacing", true).clicked() {
@@ -1302,7 +1276,7 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
                 for name in names {
                     if list_row(ui, m, &name, "styles", false).clicked() {
                         let _ = app.run("para.style", json!({"style": name}));
-                        app.canvas.want_focus = false;
+                        app.canvas.focus_pending = false;
                     }
                 }
             });
@@ -1314,7 +1288,7 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
                     if list_row(ui, m, &f, "fontdialog", false).clicked() {
                         let name = app.previews.font_stored(&f);
                         let _ = app.run("format.font", json!({"name": name}));
-                        app.canvas.want_focus = false;
+                        app.canvas.focus_pending = false;
                     }
                 }
             });
@@ -1351,7 +1325,7 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
                         let fill = h.rgb().map(|c| Color32::from_rgb(c.0, c.1, c.2));
                         if swatch(ui, m, fill).clicked() {
                             let _ = app.run("format.highlight", json!({"color": format!("{h:?}")}));
-                            app.canvas.want_focus = false;
+                            app.canvas.focus_pending = false;
                         }
                     }
                 });
@@ -1395,7 +1369,7 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
                 for (label, icon, id, params) in choices {
                     if list_row(ui, m, label, icon, false).clicked() {
                         let _ = app.run(id, params.clone());
-                        app.canvas.want_focus = false;
+                        app.canvas.focus_pending = false;
                     }
                 }
             });
@@ -1405,13 +1379,13 @@ fn format_page(app: &mut WordApp, ui: &mut Ui, m: Md, ctx: &Context, s: Sub) {
         Sub::Colour => {
             if list_row(ui, m, crate::tl!("Automatic"), "fontcolor", false).clicked() {
                 let _ = app.run("format.color", json!({"color": "auto"}));
-                app.canvas.want_focus = false;
+                app.canvas.focus_pending = false;
             }
             ui.horizontal_wrapped(|ui| {
                 for hex in FONT_COLOURS {
                     if swatch(ui, m, Some(hex_colour(hex))).clicked() {
                         let _ = app.run("format.color", json!({"color": hex}));
-                        app.canvas.want_focus = false;
+                        app.canvas.focus_pending = false;
                     }
                 }
             });
@@ -1673,7 +1647,7 @@ fn align_tiles(app: &mut WordApp, ui: &mut Ui, m: Md) {
             resp.on_hover_text(crate::tl!(label));
             if clicked {
                 let _ = app.run("table.cellAlign", json!({"value": value}));
-                app.canvas.want_focus = false;
+                app.canvas.focus_pending = false;
             }
         }
     });
@@ -1713,7 +1687,7 @@ fn shading_swatches(app: &mut WordApp, ui: &mut Ui, m: Md) {
             if clicked {
                 let value = colour.map_or(Value::Null, |h| json!(h));
                 let _ = app.run("table.shading", json!({"color": value}));
-                app.canvas.want_focus = false;
+                app.canvas.focus_pending = false;
             }
         }
     });
@@ -1869,7 +1843,13 @@ pub(crate) fn list_row(ui: &mut Ui, m: Md, label: &str, icon: &str, chevron: boo
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::tl!(label)));
     paint_state(ui, r, 0, m.on_surface, &resp);
     let mid = r.center().y;
-    icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(r.left() + 36.0, mid), vec2(24.0, 24.0)), icon, m.on_surface_variant, m.primary);
+    legacy_icons::paint(
+        ui.painter(),
+        Rect::from_center_size(Pos2::new(r.left() + 36.0, mid), vec2(24.0, 24.0)),
+        icon,
+        m.on_surface_variant,
+        m.primary,
+    );
     ui.painter().text(Pos2::new(r.left() + 72.0, mid), Align2::LEFT_CENTER, crate::tl!(label), regular(16.0), m.on_surface);
     if chevron {
         let c = Pos2::new(r.right() - 28.0, mid);
@@ -1880,102 +1860,12 @@ pub(crate) fn list_row(ui: &mut Ui, m: Md, label: &str, icon: &str, chevron: boo
     resp
 }
 
-/// A full-width 48 pt row with only a label, no icon or chevron: a choice in a list, such as the
-/// File pages' export formats. A state layer shows on hover and press.
-pub(crate) fn text_row(ui: &mut Ui, m: Md, label: &str) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LIST_ROW_H), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::tl!(label)));
-    paint_state(ui, r, 0, m.on_surface, &resp);
-    ui.painter().text(Pos2::new(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, crate::tl!(label), regular(16.0), m.on_surface);
-    resp
-}
-
-/// A switch's track: 52 x 32 pt, as Android's settings draw it.
-const SWITCH_W: f32 = 52.0;
-const SWITCH_H: f32 = 32.0;
-
-/// An on/off setting on the phone (Update 36): a full-width row with the label on the left and a
-/// switch on the right, like Android's settings. The whole row toggles and is 48 pt or taller. It
-/// is a checkbox to a screen reader, named by `text`, which the caller has already translated. Help
-/// text goes under the row.
-pub(crate) fn toggle_row(ui: &mut Ui, value: &mut bool, text: &str) -> egui::Response {
-    let m = md(ui.ctx());
-    let enabled = ui.is_enabled();
-    let color = if enabled { m.on_surface } else { state(m.on_surface, 97) };
-    // The label wraps before the switch, so a long label never runs under it.
-    let text_w = (ui.available_width() - 16.0 - 16.0 - SWITCH_W - 16.0).max(40.0);
-    let galley = ui.painter().layout(text.to_string(), regular(16.0), color, text_w);
-    let height = (galley.size().y + 24.0).max(TOUCH_H);
-    let (r, mut resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-    if enabled && resp.clicked() {
-        *value = !*value;
-        resp.mark_changed();
-    }
-    let on = *value;
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::CheckBox, enabled, on, text));
-    paint_state(ui, r, 0, m.on_surface, &resp);
-    let painter = ui.painter();
-    painter.galley(Pos2::new(r.left() + 16.0, r.center().y - galley.size().y / 2.0), galley, color);
-    // The thumb slides across and grows as the switch turns on (Material's sizes: 16 pt off, 24 pt on).
-    let t = ui.ctx().animate_bool_responsive(resp.id, on);
-    let track = Rect::from_center_size(Pos2::new(r.right() - 16.0 - SWITCH_W / 2.0, r.center().y), vec2(SWITCH_W, SWITCH_H));
-    let (fill, edge, thumb) = if on { (m.primary, m.primary, m.on_primary) } else { (m.surface_high, m.outline, m.outline) };
-    let fade = |c: Color32| if enabled { c } else { state(c, 97) };
-    let edge_stroke = if on { egui::Stroke::NONE } else { egui::Stroke::new(2.0, fade(edge)) };
-    painter.rect(track, CornerRadius::same((SWITCH_H / 2.0) as u8), fade(fill), edge_stroke, egui::StrokeKind::Inside);
-    let radius = 8.0 + 4.0 * t;
-    let x = track.left() + 16.0 + (SWITCH_W - 32.0) * t;
-    painter.circle_filled(Pos2::new(x, track.center().y), radius, fade(thumb));
-    resp
-}
-
 // Dialogs as bottom sheets (Update 22). Every dialog that opens on the phone goes through
 // `dialog_sheet`, and its OK/Cancel row through `dialogs::buttons`, which lands in the sheet's footer.
 
 /// The touch target of a dialog control (buttons, checkboxes, radio buttons, combo boxes, text
 /// fields): Android's 48 pt minimum.
 pub const TOUCH_H: f32 = 48.0;
-/// A sheet's title row: the dialog name and its close button.
-const SHEET_TITLE_H: f32 = 56.0;
-/// The pinned action row: one 48 pt row of buttons with 12 pt above and below.
-const SHEET_FOOTER_H: f32 = TOUCH_H + 24.0;
-/// The gutter at a sheet's sides and under its content.
-const SHEET_GUTTER: f32 = 16.0;
-/// A sheet's top corner radius (Material's large shape).
-const SHEET_R: u8 = 28;
-/// A sheet taller than this share of the screen takes the whole screen.
-const SHEET_FULL: f32 = 0.85;
-
-fn sheet_height_key() -> egui::Id {
-    egui::Id::unique("phone_dialog_sheet_h")
-}
-
-fn sheet_footer_key() -> egui::Id {
-    egui::Id::unique("phone_dialog_footer")
-}
-
-fn sheet_wanted_key() -> egui::Id {
-    egui::Id::unique("phone_dialog_footer_wanted")
-}
-
-/// The sheet's pinned action row this frame, or None when no sheet has one open. Asking for it also
-/// marks that the open sheet has an action row, so the next frame reserves the space for it.
-pub(crate) fn footer(ctx: &Context) -> Option<Rect> {
-    ctx.data_mut(|d| d.insert_temp(sheet_wanted_key(), true));
-    ctx.data(|d| d.get_temp::<Rect>(sheet_footer_key()))
-}
-
-/// Touch sizing for a dialog's controls, set once on the sheet's Ui and inherited by its children:
-/// a 48 pt minimum height for buttons, checkboxes, radio buttons, combo boxes and sliders
-/// (`interact_size`), taller padding for text fields, and 16 pt text.
-pub(crate) fn touch_style(ui: &mut Ui) {
-    let style = ui.style_mut();
-    style.spacing.interact_size.y = TOUCH_H;
-    style.spacing.button_padding = vec2(12.0, 12.0);
-    for ts in [egui::TextStyle::Body, egui::TextStyle::Button] {
-        style.text_styles.insert(ts, regular(16.0));
-    }
-}
 
 /// A single-line text field: 48 pt tall on the phone, where Android asks for that touch target
 /// (egui's TextEdit ignores `interact_size`, so the height is its `min_size`). Unchanged on desktop.
@@ -2002,70 +1892,55 @@ pub(crate) fn compact_field<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R
     }
 }
 
-/// Shows a dialog as a bottom sheet on the phone: the full width of the screen, a title row with a
-/// close button, the body scrolling in the space left, and its action row pinned at the bottom
-/// (see `footer`). The sheet is as tall as its content was last frame, and the whole screen once
-/// that is over 85% of it. Escape closes it, as Back does, unless a popup is open over it. `body`
-/// returns true to close. Returns whether to close, and the sheet's response.
-pub(crate) fn dialog_sheet(ctx: &Context, id: egui::Id, title: &str, body: impl FnOnce(&mut Ui) -> bool) -> (bool, egui::Response) {
-    let m = md(ctx);
-    let screen = ctx.content_rect();
-    let max_h = screen.height() * SHEET_FULL;
-    let wanted = ctx.data_mut(|d| {
-        let w = d.get_temp::<bool>(sheet_wanted_key()).unwrap_or(true);
-        d.insert_temp(sheet_wanted_key(), false);
-        w
-    });
-    let total = ctx.data(|d| d.get_temp::<f32>(sheet_height_key())).unwrap_or(max_h);
-    let full = total >= max_h;
-    let h = if full { screen.height() } else { total };
-    let rect = Rect::from_min_max(Pos2::new(screen.left(), screen.bottom() - h), screen.right_bottom());
-    let footer_h = if wanted { SHEET_FOOTER_H } else { 0.0 };
-    let footer_rect = wanted.then(|| Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - SHEET_FOOTER_H), rect.right_bottom()));
-    let body_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + SHEET_TITLE_H), Pos2::new(rect.right(), rect.bottom() - footer_h));
-    ctx.data_mut(|d| match footer_rect {
-        Some(r) => {
-            d.insert_temp(sheet_footer_key(), r);
-        }
-        None => d.remove::<Rect>(sheet_footer_key()),
-    });
-    let mut close = false;
-    let out = egui::Area::new(id).order(Order::Foreground).fixed_pos(rect.min).constrain(false).movable(false).show(ctx, |ui| {
-        // Claim the sheet's rect: the area sizes to what it allocates, and a tap on the sheet must not
-        // reach the page under it.
-        ui.allocate_rect(rect, Sense::hover());
-        let radius = if full { CornerRadius::ZERO } else { CornerRadius { nw: SHEET_R, ne: SHEET_R, sw: 0, se: 0 } };
-        ui.painter().rect_filled(rect, radius, m.surface_low);
-        let title_rect = Rect::from_min_size(rect.min, vec2(rect.width(), SHEET_TITLE_H));
-        ui.painter().text(
-            Pos2::new(title_rect.left() + SHEET_GUTTER, title_rect.center().y),
-            Align2::LEFT_CENTER,
-            crate::tl!(title),
-            medium(18.0),
-            m.on_surface,
-        );
-        let mut title_ui = ui.new_child(egui::UiBuilder::new().max_rect(title_rect).layout(Layout::right_to_left(egui::Align::Center)));
-        close = icon_button(&mut title_ui, m, "close", "Close").clicked();
-        let mut body_ui =
-            ui.new_child(egui::UiBuilder::new().max_rect(body_rect.shrink2(vec2(SHEET_GUTTER, 0.0))).layout(Layout::top_down(egui::Align::Min)));
-        let scroll = egui::ScrollArea::vertical().id_salt(id.with("body")).auto_shrink([false, false]).max_height(body_rect.height()).show(
-            &mut body_ui,
-            |ui| {
-                touch_style(ui);
-                body(ui)
-            },
-        );
-        close |= scroll.inner;
-        let total_now = SHEET_TITLE_H + scroll.content_size.y + SHEET_GUTTER + footer_h;
-        ctx.data_mut(|d| d.insert_temp(sheet_height_key(), total_now));
-        if let Some(f) = footer_rect {
-            ui.painter().line_segment([f.left_top(), f.right_top()], egui::Stroke::new(1.0, m.outline_variant));
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ui.ctx()) && !crate::colors::is_open(ui.ctx()) {
-            close = true;
-        }
-    });
-    (close, out.response)
+impl WordApp {
+    /// Whether the document canvas has keyboard focus for editing: no dialog, sheet or File view
+    /// is open, and the canvas has focus this frame.
+    pub fn canvas_editing(&self, ctx: &Context) -> bool {
+        self.dialog_host.is_empty() && !self.ui.backstage && !can_go_back(ctx) && self.canvas.focused(ctx)
+    }
+
+    /// Whether Android Back has something open to close: a dialog (Back is its Escape), a phone
+    /// sheet or menu, the File view, a context menu, or a selection (Back collapses it, so the app
+    /// stays open).
+    pub fn can_go_back(&self, ctx: &Context) -> bool {
+        !self.dialog_host.is_empty() || can_go_back(ctx) || self.ui.backstage || self.canvas.context_menu_open || !self.session.sel.is_collapsed()
+    }
+
+    /// The phone's formatting bar is drawn unless a dialog or Read Aloud is open.
+    pub(crate) fn formatting_bar_shown(&self) -> bool {
+        self.dialog_host.is_empty() && !(self.phone && self.session.read_aloud.open)
+    }
+
+    /// Opens the phone's tab sheet on a tab (0 Home ... 5 Table, 6 Picture), as ⋮ does. Used by the
+    /// headless screenshots.
+    pub fn open_phone_sheet(&mut self, ctx: &Context, tab: usize) {
+        open_menu(self, ctx, tab);
+    }
+}
+
+/// The phone's bars around the page, drawn before the shell, which then gets the space between
+/// them: the app bar, the status strip and the formatting bar. A phone opens a document in Print
+/// Layout, the pages as they print, zoomed to the page width. View › Web Layout reflows the text
+/// to the screen.
+pub(crate) fn chrome(app: &mut WordApp, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+    app.phone = true;
+    if !app.has_document() {
+        top_bar(app, ui);
+        status_line(app, ui);
+        return;
+    }
+    if !app.phone_fitted {
+        app.phone_fitted = true;
+        let _ = app.run("view.printLayout", json!({}));
+        let _ = app.run("view.pageWidth", json!({}));
+    }
+    follow_theme(app, &ctx);
+    top_bar(app, ui);
+    status_line(app, ui);
+    if app.formatting_bar_shown() {
+        bottom_bar(app, ui);
+    }
 }
 
 #[cfg(test)]

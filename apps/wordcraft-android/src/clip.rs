@@ -40,6 +40,52 @@ pub fn take_outgoing() -> String {
     OUTGOING.lock().ok().and_then(|mut v| v.take()).map(|t| format!("c{t}")).unwrap_or_default()
 }
 
+/// The framework's clipboard on Android: plain text through [`copied`] and [`text`].
+#[cfg(target_os = "android")]
+pub struct AndroidClipboard;
+
+#[cfg(target_os = "android")]
+impl craft::platform::clipboard::ClipboardBackend for AndroidClipboard {
+    fn write(&mut self, flavors: &[craft::platform::clipboard::Flavor]) -> Result<usize, craft::platform::clipboard::ClipboardError> {
+        use craft::platform::clipboard::TEXT;
+        match flavors.iter().position(|f| f.mime == TEXT) {
+            Some(i) => {
+                copied(String::from_utf8_lossy(&flavors[i].data).into_owned());
+                Ok(i)
+            }
+            // Only text reaches Android's clipboard: anything else empties it.
+            None => {
+                copied(String::new());
+                Ok(0)
+            }
+        }
+    }
+
+    fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<craft::platform::clipboard::Flavor>, craft::platform::clipboard::ClipboardError> {
+        use craft::platform::clipboard::{ClipboardError, Flavor, TEXT};
+        if !mimes.contains(&TEXT) {
+            return Ok(None);
+        }
+        let Some(t) = text().filter(|t| !t.is_empty()) else { return Ok(None) };
+        if t.len() as u64 > limit {
+            return Err(ClipboardError::TooLarge { limit });
+        }
+        Ok(Some(Flavor { mime: TEXT.into(), data: t.into_bytes() }))
+    }
+
+    fn read_image(&mut self, _limit: u64) -> Result<Option<craft::platform::clipboard::ClipboardImage>, craft::platform::clipboard::ClipboardError> {
+        Ok(None)
+    }
+
+    fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<std::path::PathBuf>>, craft::platform::clipboard::ClipboardError> {
+        Ok(None)
+    }
+
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        mimes.contains(&craft::platform::clipboard::TEXT) && text().is_some_and(|t| !t.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
