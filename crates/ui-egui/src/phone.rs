@@ -1919,8 +1919,9 @@ impl WordApp {
 }
 
 /// The phone's bars around the page, drawn before the shell, which then gets the space between
-/// them: the app bar, the status strip and the formatting bar. A phone opens a document in Web
-/// Layout, the edit view, where text reflows to the screen at a readable size.
+/// them: the app bar, the status strip and the formatting bar. A phone opens a document in Print
+/// Layout, the pages as they print, zoomed to the page width. View › Web Layout reflows the text
+/// to the screen.
 pub(crate) fn chrome(app: &mut WordApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     app.phone = true;
@@ -1931,7 +1932,8 @@ pub(crate) fn chrome(app: &mut WordApp, ui: &mut Ui) {
     }
     if !app.phone_fitted {
         app.phone_fitted = true;
-        let _ = app.run("view.webLayout", json!({}));
+        let _ = app.run("view.printLayout", json!({}));
+        let _ = app.run("view.pageWidth", json!({}));
     }
     follow_theme(app, &ctx);
     top_bar(app, ui);
