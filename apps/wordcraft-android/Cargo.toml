@@ -27,6 +27,7 @@ egui-winit = { git = "https://github.com/storytold/egui.git", rev = "6d518fc7996
 wordcraft-engine = { workspace = true }
 wordcraft-ui-egui = { workspace = true }
 android_logger = "0.15"
+pollster = "1"
 android-activity = { version = "0.6", features = ["game-activity"] }
 jni = "0.22"
 log = { workspace = true }

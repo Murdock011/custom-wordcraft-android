@@ -21,6 +21,8 @@ const KEYCODE_ESCAPE: i32 = 111;
 const KEYCODE_DEL: i32 = 67;
 const KEYCODE_FORWARD_DEL: i32 = 112;
 const KEYCODE_ENTER: i32 = 66;
+const KEYCODE_DPAD_LEFT: i32 = 21;
+const KEYCODE_DPAD_RIGHT: i32 = 22;
 
 /// A composition: the span in the document, the paragraph's position it is in, and whether it was
 /// just edited (then it is read again from the document before the next message).
@@ -284,6 +286,8 @@ impl Shell {
                     KEYCODE_DEL => Key::Backspace,
                     KEYCODE_FORWARD_DEL => Key::Delete,
                     KEYCODE_ESCAPE => Key::Escape,
+                    KEYCODE_DPAD_LEFT => Key::ArrowLeft,
+                    KEYCODE_DPAD_RIGHT => Key::ArrowRight,
                     _ => return,
                 };
                 self.press(key);
@@ -337,6 +341,8 @@ impl Shell {
                     KEYCODE_DEL => Key::Backspace,
                     KEYCODE_FORWARD_DEL => Key::Delete,
                     KEYCODE_ESCAPE => Key::Escape,
+                    KEYCODE_DPAD_LEFT => Key::ArrowLeft,
+                    KEYCODE_DPAD_RIGHT => Key::ArrowRight,
                     _ => return,
                 };
                 self.press(key);
@@ -406,6 +412,12 @@ impl eframe::App for Shell {
         // Insets are applied by the Kotlin MainActivity as padding on the content view, so egui's
         // area is already the free area above the status bar and the keyboard.
         let ctx = ui.ctx().clone();
+        ime::UI_STARTED.store(true, Ordering::Relaxed);
+        // The GPU failed (a surface error before the first frame): close eframe. `android_main` then keeps the
+        // activity up for the driver dialog, without eframe.
+        if ime::GPU_FAILED.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         let _ = ime::WAKE.set(Box::new(move || ctx.request_repaint()));
         let idle = !self.applying;
         let sel_before = self.app.session.sel.clone();

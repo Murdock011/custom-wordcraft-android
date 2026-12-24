@@ -7541,6 +7541,7 @@ dependencies = [
  "egui-winit",
  "jni",
  "log",
+ "pollster 1.0.1",
  "wordcraft-engine",
  "wordcraft-ui-egui",
 ]

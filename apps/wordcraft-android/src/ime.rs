@@ -42,6 +42,11 @@ pub static CAN_GO_BACK: AtomicBool = AtomicBool::new(false);
 pub static CANVAS_EDITING: AtomicBool = AtomicBool::new(false);
 /// File › Close ended the app: Kotlin finishes the activity.
 pub static QUIT: AtomicBool = AtomicBool::new(false);
+/// The GPU could not be set up (no adapter, or the window surface failed before the first frame). Kotlin
+/// shows a dialog for it (`nativeGpuFailed`).
+pub static GPU_FAILED: AtomicBool = AtomicBool::new(false);
+/// Whether eframe has run the first `ui` call, i.e. the window surface was set up (see `android::gpu_setup`).
+pub static UI_STARTED: AtomicBool = AtomicBool::new(false);
 /// Whether the system is in night mode (set by Kotlin; winit reports no theme on Android).
 pub static NIGHT: AtomicBool = AtomicBool::new(false);
 

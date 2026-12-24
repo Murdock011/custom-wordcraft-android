@@ -244,15 +244,22 @@ pub fn drain_saved() -> Vec<(u64, Done)> {
     SAVED.lock().map(|mut v| v.drain(..).collect()).unwrap_or_default()
 }
 
-/// Picked documents as (location, bytes); the cache files are removed.
+/// Picked documents as (location, bytes). The cache files are removed; an unreadable one is reported
+/// and not opened, so a failed read can never become an empty document that Save writes over the original.
 pub fn drain_opened() -> Vec<(String, Vec<u8>)> {
-    let picked: Vec<_> = OPENED.lock().map(|mut v| v.drain(..).collect()).unwrap_or_default();
+    let picked: Vec<(String, String)> = OPENED.lock().map(|mut v| v.drain(..).collect()).unwrap_or_default();
     picked
         .into_iter()
-        .map(|(loc, path)| {
-            let bytes = std::fs::read(&path).unwrap_or_default();
+        .filter_map(|(loc, path)| {
+            let bytes = std::fs::read(&path);
             let _ = std::fs::remove_file(&path);
-            (loc, bytes)
+            match bytes {
+                Ok(b) => Some((loc, b)),
+                Err(e) => {
+                    notice(format!("Couldn't read {loc}: {e}"));
+                    None
+                }
+            }
         })
         .collect()
 }
@@ -321,7 +328,8 @@ mod tests {
         assert_eq!(mine, vec![(20, Done::Saved(Some("content://d/u/quokka (1).docx".into()))), (21, Done::Saved(None))]);
         opened("quokka.docx".into(), "/nonexistent".into(), "content://d/q".into());
         let picked: Vec<_> = drain_opened().into_iter().filter(|(l, _)| l.starts_with("content://d/q")).collect();
-        assert_eq!(picked, vec![("content://d/q/quokka.docx".to_string(), Vec::new())]);
+        assert!(picked.is_empty(), "a file that cannot be read is not opened as an empty document");
+        assert!(drain_notices().iter().any(|n| n.starts_with("Couldn't read content://d/q/quokka.docx")));
     }
 
     #[test]
